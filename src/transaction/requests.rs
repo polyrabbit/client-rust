@@ -226,8 +226,6 @@ pub fn new_prewrite_request(
     req.primary_lock = primary_lock;
     req.start_version = start_version;
     req.lock_ttl = lock_ttl;
-    // FIXME: Lite resolve lock is currently disabled
-    req.txn_size = u64::MAX;
 
     req
 }
@@ -252,7 +250,7 @@ impl KvRequest for kvrpcpb::PrewriteRequest {
 }
 
 impl Shardable for kvrpcpb::PrewriteRequest {
-    type Shard = Vec<kvrpcpb::Mutation>;
+    type Shard = (Vec<kvrpcpb::Mutation>, u64);
 
     fn shards(
         &self,
@@ -263,18 +261,25 @@ impl Shardable for kvrpcpb::PrewriteRequest {
 
         region_stream_for_keys(mutations.into_iter(), pd_client.clone())
             .flat_map(|result| match result {
-                Ok((mutations, region)) => stream::iter(kvrpcpb::PrewriteRequest::batches(
-                    mutations,
-                    TXN_COMMIT_BATCH_SIZE,
-                ))
-                .map(move |batch| Ok((batch, region.clone())))
-                .boxed(),
+                Ok((mutations, region)) => {
+                    let txn_size = mutations.len() as u64;
+                    stream::iter(Self::batches(mutations, TXN_COMMIT_BATCH_SIZE))
+                        .map(move |batch| Ok(((batch, txn_size), region.clone())))
+                        .boxed()
+                }
                 Err(e) => stream::iter(Err(e)).boxed(),
             })
             .boxed()
     }
 
-    fn apply_shard(&mut self, shard: Self::Shard) {
+    fn apply_shard(&mut self, (shard, txn_size): Self::Shard) {
+        // Re-sharding a single batch can undercount the keys in the new region.
+        self.txn_size = if self.txn_size == 0 {
+            txn_size
+        } else {
+            u64::MAX
+        };
+
         // Only need to set secondary keys if we're sending the primary key.
         if self.use_async_commit && !self.mutations.iter().any(|m| m.key == self.primary_lock) {
             self.secondaries = vec![];
@@ -1011,6 +1016,39 @@ mod tests {
     use super::CollectSecondaryLocks;
     use super::TransactionStatus;
     use super::TransactionStatusKind;
+
+    #[tokio::test]
+    async fn prewrite_size_counts_region_keys_before_batching() {
+        use std::sync::Arc;
+
+        use futures::TryStreamExt;
+
+        use crate::mock::MockPdClient;
+        use crate::request::Shardable;
+
+        let client = Arc::new(MockPdClient::default());
+        let mutations = [1, 2, 11]
+            .into_iter()
+            .map(|key| kvrpcpb::Mutation {
+                key: vec![key],
+                value: vec![0; super::TXN_COMMIT_BATCH_SIZE as usize],
+                ..Default::default()
+            })
+            .collect();
+        let req = super::new_prewrite_request(mutations, vec![1], 1, 100);
+        let mut shards = req.shards(&client);
+        for size in [2, 2, 1] {
+            let (shard, _) = shards.try_next().await.unwrap().unwrap();
+            let mut batch = req.clone_then_apply_shard(shard);
+            assert_eq!(batch.mutations.len(), 1);
+            assert_eq!(batch.txn_size, size);
+
+            let (retry, _) = batch.shards(&client).try_next().await.unwrap().unwrap();
+            batch.apply_shard(retry);
+            assert_eq!(batch.txn_size, u64::MAX);
+        }
+        assert!(shards.try_next().await.unwrap().is_none());
+    }
 
     /// The transaction whose secondary locks the merge tests check.
     const TXN_VERSION: u64 = 42;

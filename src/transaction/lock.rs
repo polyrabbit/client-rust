@@ -89,6 +89,8 @@ pub async fn resolve_locks(
     pd_client: Arc<impl PdClient>,
     keyspace: Keyspace,
 ) -> Result<Vec<kvrpcpb::LockInfo> /* live_locks */> {
+    const RESOLVE_LOCK_LITE_THRESHOLD: u64 = 16;
+
     debug!("resolving locks");
     reject_shared_locks(&locks)?;
     let ts = pd_client.clone().get_timestamp().await?;
@@ -100,7 +102,7 @@ pub async fn resolve_locks(
     // through several locks is queried (or recovered) only once.
     let mut lock_resolver = LockResolver::new(ResolveLocksContext::default());
     // Regions already swept by ResolveLock, per transaction.
-    let mut clean_regions: HashMap<u64, HashSet<RegionVerId>> = HashMap::new();
+    let mut clean_regions = HashSet::new();
     // We must check txn status for *all* locks, not only TTL-expired ones.
     //
     // TTL only indicates whether a lock is *possibly* orphaned; it does not mean the transaction
@@ -132,17 +134,24 @@ pub async fn resolve_locks(
             }
             LockAction::Done => continue,
         };
-        let regions = clean_regions.entry(lock.lock_version).or_default();
+        let lite = (1..RESOLVE_LOCK_LITE_THRESHOLD).contains(&lock.txn_size)
+            && !lock.is_txn_file
+            && !lock.use_async_commit
+            && keys.is_empty();
+        if lite && lock.key == lock.primary_lock {
+            // CheckTxnStatus has already resolved the primary.
+            continue;
+        }
         for key in keys.iter().chain([&lock.key]) {
             resolve_lock_with_retry(
                 key.into(),
-                lock.lock_version,
+                &lock,
                 commit_version,
-                lock.is_txn_file,
+                lite,
                 pd_client.clone(),
                 keyspace,
                 OPTIMISTIC_BACKOFF,
-                regions,
+                &mut clean_regions,
             )
             .await?;
         }
@@ -216,19 +225,18 @@ async fn pessimistic_rollback_lock(
     Ok(())
 }
 
-/// Resolve every lock of transaction `start_version` in the region holding `key`, unless that
-/// region is already in `clean_regions`. ResolveLock sweeps the whole region, so one successful
-/// request per region is enough no matter how many of the transaction's keys point to it.
+/// Resolve one key or sweep its region. Only a sweep covers other locks of the
+/// same transaction in that region.
 #[allow(clippy::too_many_arguments)]
 async fn resolve_lock_with_retry(
     key: &Key,
-    start_version: u64,
+    lock: &kvrpcpb::LockInfo,
     commit_version: u64,
-    is_txn_file: bool,
+    lite: bool,
     pd_client: Arc<impl PdClient>,
     keyspace: Keyspace,
     mut backoff: Backoff,
-    clean_regions: &mut HashSet<RegionVerId>,
+    clean_regions: &mut HashSet<(u64, RegionVerId)>,
 ) -> Result<()> {
     debug!("resolving locks with retry");
     let mut attempt = 0;
@@ -236,12 +244,15 @@ async fn resolve_lock_with_retry(
         attempt += 1;
         debug!("resolving locks: attempt {}", attempt);
         let store = pd_client.clone().store_for_key(key).await?;
-        let ver_id = store.region_with_leader.ver_id();
-        if clean_regions.contains(&ver_id) {
+        let region = (lock.lock_version, store.region_with_leader.ver_id());
+        if clean_regions.contains(&region) {
             return Ok(());
         }
-        let request =
-            requests::new_resolve_lock_request(start_version, commit_version, is_txn_file);
+        let mut request =
+            requests::new_resolve_lock_request(lock.lock_version, commit_version, lock.is_txn_file);
+        if lite {
+            request.keys.push(key.to_vec());
+        }
         let plan_builder =
             match crate::request::PlanBuilder::new(pd_client.clone(), keyspace, request)
                 .single_region_with_store(store.clone())
@@ -263,7 +274,9 @@ async fn resolve_lock_with_retry(
         let plan = plan_builder.extract_error().plan();
         match plan.execute().await {
             Ok(_) => {
-                clean_regions.insert(ver_id);
+                if !lite {
+                    clean_regions.insert(region);
+                }
                 return Ok(());
             }
             // Retry on region error. `ResolveLockResponse` can have at most 1 error, and
@@ -291,9 +304,9 @@ async fn resolve_lock_with_retry(
                         "resolve_lock error, unexpected resolve err: {:?}, lock: {{key: {}, start_version: {}, commit_version: {}, is_txn_file: {}}}",
                         key_err,
                         format_key_for_log(key),
-                        start_version,
+                        lock.lock_version,
                         commit_version,
-                        is_txn_file,
+                        lock.is_txn_file,
                     );
                     return Err(Error::KeyError(key_err));
                 }
@@ -302,7 +315,7 @@ async fn resolve_lock_with_retry(
             },
             Err(e) if is_grpc_error(&e) => match backoff.next_delay_duration() {
                 Some(duration) => {
-                    pd_client.invalidate_region_cache(ver_id.clone()).await;
+                    pd_client.invalidate_region_cache(region.1).await;
                     if let Ok(store_id) = store.region_with_leader.get_store_id() {
                         pd_client.invalidate_store_cache(store_id).await;
                     }
@@ -957,11 +970,15 @@ mod tests {
         )));
 
         let key = vec![1];
+        let lock = kvrpcpb::LockInfo {
+            lock_version: 1,
+            ..Default::default()
+        };
         let region1 = MockPdClient::region1();
         let mut clean_regions = HashSet::new();
         resolve_lock_with_retry(
             (&key).into(),
-            1,
+            &lock,
             2,
             false,
             client.clone(),
@@ -971,7 +988,10 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(clean_regions, HashSet::from([region1.ver_id()]));
+        assert_eq!(
+            clean_regions,
+            HashSet::from([(lock.lock_version, region1.ver_id())])
+        );
 
         // Test resolve lock over retry limit
         fail::cfg(
@@ -982,8 +1002,8 @@ mod tests {
         let key = vec![100];
         resolve_lock_with_retry(
             (&key).into(),
-            3,
-            4,
+            &lock,
+            2,
             false,
             client,
             keyspace,
@@ -994,9 +1014,19 @@ mod tests {
         .expect_err("should return error");
     }
 
+    #[rstest::rstest]
+    #[case([15; 3], 2, true)]
+    #[case([15; 3], 0, true)]
+    #[case([16; 3], 2, false)]
+    #[case([0; 3], 2, false)]
+    #[case([u64::MAX, 3, 3], 2, false)]
     #[tokio::test]
     #[serial]
-    async fn test_resolve_locks_resolves_committed_even_if_ttl_not_expired() {
+    async fn test_resolve_final_transaction_before_ttl_expires(
+        #[case] txn_sizes: [u64; 3],
+        #[case] commit_version: u64,
+        #[case] lite: bool,
+    ) {
         let check_txn_status_count = Arc::new(AtomicUsize::new(0));
         let resolve_lock_count = Arc::new(AtomicUsize::new(0));
 
@@ -1007,33 +1037,48 @@ mod tests {
                 if req.is::<kvrpcpb::CheckTxnStatusRequest>() {
                     check_txn_status_count_captured.fetch_add(1, Ordering::SeqCst);
                     let resp = kvrpcpb::CheckTxnStatusResponse {
-                        commit_version: 2,
+                        commit_version,
                         action: kvrpcpb::Action::NoAction as i32,
                         ..Default::default()
                     };
                     return Ok(Box::new(resp) as Box<dyn Any>);
                 }
-                if req.is::<kvrpcpb::ResolveLockRequest>() {
-                    resolve_lock_count_captured.fetch_add(1, Ordering::SeqCst);
+                if let Some(req) = req.downcast_ref::<kvrpcpb::ResolveLockRequest>() {
+                    let index = resolve_lock_count_captured.fetch_add(1, Ordering::SeqCst);
+                    assert_eq!(req.commit_version, commit_version);
+                    if lite {
+                        assert_eq!(req.keys, [vec![2 + index as u8]]);
+                    } else {
+                        assert!(req.keys.is_empty());
+                    }
                     return Ok(Box::<kvrpcpb::ResolveLockResponse>::default() as Box<dyn Any>);
                 }
                 panic!("unexpected request type: {:?}", req.type_id());
             },
         )));
 
-        let mut lock = kvrpcpb::LockInfo::default();
-        lock.key = vec![1];
-        lock.primary_lock = vec![1];
-        lock.lock_version = 1;
-        lock.lock_ttl = 100; // not expired under MockPdClient's Timestamp::default()
-
-        let live_locks = resolve_locks(vec![lock], Timestamp::default(), client, Keyspace::Disable)
+        // The primary and both secondaries are in the same region.
+        let locks = (1..=3)
+            .zip(txn_sizes)
+            .map(|(key, txn_size)| kvrpcpb::LockInfo {
+                key: vec![key],
+                primary_lock: vec![1],
+                lock_version: 1,
+                lock_ttl: 100, // not expired under MockPdClient's Timestamp::default()
+                txn_size,
+                ..Default::default()
+            })
+            .collect();
+        let live_locks = resolve_locks(locks, Timestamp::default(), client, Keyspace::Disable)
             .await
             .unwrap();
 
         assert!(live_locks.is_empty());
         assert_eq!(check_txn_status_count.load(Ordering::SeqCst), 1);
-        assert_eq!(resolve_lock_count.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            resolve_lock_count.load(Ordering::SeqCst),
+            if lite { 2 } else { 1 }
+        );
     }
 
     #[rstest::rstest]
